@@ -95,6 +95,16 @@ function post_types(): array
             'graphql_plural' => 'expertises',
         ]),
         new PostType([
+            'key'            => 'situations',
+            'singular'       => 'Situation',
+            'plural'         => 'Situations',
+            'feminine'       => false,
+            'slug'           => 'situations',
+            'icon'           => 'dashicons-groups',
+            'graphql_single' => 'situation',
+            'graphql_plural' => 'situations',
+        ]),
+        new PostType([
             'key'            => 'faqs',
             'singular'       => 'Faq',
             'plural'         => 'Faqs',
