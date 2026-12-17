@@ -43,18 +43,104 @@ function acf_raw_setting( $name = '' ) {
  *
  * alias of acf()->update_setting()
  *
- * @since   ACF 5.0.0
+ * Saving to the database doesn't check the current user's capabilities, so callers acting on
+ * user input must check them first.
  *
- * @param   $name (string)
- * @param   $value (mixed)
- * @return  n/a
+ * Settings that can be saved in the database, but are updated here without $save_to_db
+ * (e.g. from a theme or plugin on "acf/init"), are treated as set in code, even if they're
+ * registered with "acf/settings/allowed_db_settings" afterwards. Their in-memory value then
+ * takes precedence over the database value, and they are locked in the settings UI.
+ *
+ * @since ACF 5.0.0
+ * @since SCF 6.9.10 Added the `$save_to_db` parameter.
+ *
+ * @param string  $name       The name of the setting.
+ * @param mixed   $value      The value for the setting.
+ * @param boolean $save_to_db Whether to save to the db (true) or not (false). Defaults to false.
+ * @return mixed True on success, a WP_Error if the value couldn't be saved to the database.
  */
-function acf_update_setting( $name, $value ) {
+function acf_update_setting( $name, $value, $save_to_db = false ) {
 	// validate name.
 	$name = acf_validate_setting( $name );
 
+	$allowed_in_db_settings = acf_get_allowed_db_settings();
+
+	// If this setting is allowed to be saved in the database, save it there.
+	if ( $save_to_db && array_key_exists( $name, $allowed_in_db_settings ) ) {
+		// Sanitize and save value to database.
+		$sanitizer              = $allowed_in_db_settings[ $name ]['sanitize_callback'];
+		$sanitized_for_db_value = call_user_func( $sanitizer, $value );
+
+		// Store booleans as integers: WordPress serialises false as '' which update_option
+		// treats as a missing option and skips, so it would never insert false.
+		$db_value        = is_bool( $sanitized_for_db_value ) ? (int) $sanitized_for_db_value : $sanitized_for_db_value;
+		$db_save_success = update_option( 'acf_' . $name, $db_value, $allowed_in_db_settings[ $name ]['autoload'] );
+		$current         = get_option( 'acf_' . $name, null );
+
+		// update_option also returns false when the value is unchanged, so check the stored value.
+		// Use null default: get_option returns false for missing options, which loose-equals 0
+		// and would mask a genuine failure when saving boolean false (stored as 0).
+		// phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual, WordPress.PHP.StrictComparisons.LooseComparison -- "1" from the database must equal 1.
+		if ( ! $db_save_success && ( null === $current || $current != $db_value ) ) {
+			// Return before acf()->update_setting so that the setting in memory always aligns with the setting in the database.
+			return new WP_Error(
+				'acf_update_setting_failed',
+				__( 'Failed to save setting to database.', 'secure-custom-fields' ),
+				array(
+					'status'  => 500,
+					'setting' => $name,
+				)
+			);
+		}
+	} elseif ( ! $save_to_db ) {
+		// Record every setting updated in code, not only those already allowed in the database: a plugin may register
+		// its setting with "acf/settings/allowed_db_settings" after a theme sets it here. acf_is_setting_set_in_code()
+		// only reports settings that are allowed in the database.
+		$set_in_code = (array) acf_get_data( 'settings_set_in_code' );
+		if ( empty( $set_in_code[ $name ] ) ) {
+			$set_in_code[ $name ] = true;
+			acf_set_data( 'settings_set_in_code', $set_in_code );
+		}
+	}
+
+	// Keep the setting in memory as it was saved to the database, not as it was passed in.
+	if ( isset( $sanitized_for_db_value ) ) {
+		$value = $sanitized_for_db_value;
+	}
+
 	// update.
 	return acf()->update_setting( $name, $value );
+}
+
+/**
+ * Returns true if a database-backed setting has been set in code via acf_update_setting().
+ *
+ * This holds whether the setting was registered with "acf/settings/allowed_db_settings" before or after it was
+ * set in code. Settings that aren't allowed in the database always return false.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param string $name The name of the setting.
+ * @return boolean
+ */
+function acf_is_setting_set_in_code( $name ) {
+	$name        = acf_validate_setting( $name );
+	$set_in_code = (array) acf_get_data( 'settings_set_in_code' );
+
+	return ! empty( $set_in_code[ $name ] ) && array_key_exists( $name, acf_get_allowed_db_settings() );
+}
+
+/**
+ * Returns true if a setting is managed in code, either via an "acf/settings/{$name}" filter
+ * or via acf_update_setting(), and so cannot be changed in the settings UI.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param string $name The name of the setting.
+ * @return boolean
+ */
+function acf_is_setting_managed( $name ) {
+	return false !== has_filter( "acf/settings/{$name}" ) || acf_is_setting_set_in_code( $name );
 }
 
 /**
@@ -88,10 +174,272 @@ function acf_get_setting( $name, $value = null ) {
 		$value = acf_raw_setting( $name );
 	}
 
+	// Prior to running filters, check if this setting has been saved in the database.
+	// Values set in code via acf_update_setting() take precedence over the database.
+	$allowed_in_db_settings = acf_get_allowed_db_settings();
+
+	if ( array_key_exists( $name, $allowed_in_db_settings ) && ! acf_is_setting_set_in_code( $name ) ) {
+		$value = get_option( 'acf_' . $name, $value );
+
+		// Booleans are saved as 1/0 and come back from the database as strings, so restore the boolean.
+		// Only the boolean sanitizer is applied: other sanitize callbacks are written to run on save, not on every read.
+		if ( null !== $value && 'wp_validate_boolean' === $allowed_in_db_settings[ $name ]['sanitize_callback'] ) {
+			$value = wp_validate_boolean( $value );
+		}
+	}
+
 	// filter.
 	$value = apply_filters( "acf/settings/{$name}", $value );
 
 	return $value;
+}
+
+/**
+ * Returns the settings that can be saved in the database from the settings page, with their sanitize callbacks.
+ *
+ * Values are stored in options named "acf_{$name}", the same options ACF uses, so sites moving between ACF
+ * and SCF keep their settings. Other plugins can add settings with the "acf/settings/allowed_db_settings" filter.
+ *
+ * This is called from acf_get_setting(), so the filtered result is cached until the callbacks
+ * on the filter change.
+ *
+ * @since SCF 6.9.10
+ *
+ * @return array<string, array{sanitize_callback: callable, autoload: bool}>
+ */
+function acf_get_allowed_db_settings(): array {
+	global $wp_filter;
+
+	static $cache     = null;
+	static $cache_key = null;
+	static $building  = false;
+
+	// Key the cache on the registered callbacks so filters added or removed later are respected.
+	// Keeping a copy of the callbacks array is cheap to compare: while no filter is added or removed,
+	// it's the same array in memory, so === returns without walking it.
+	$key = isset( $wp_filter['acf/settings/allowed_db_settings'] ) ? $wp_filter['acf/settings/allowed_db_settings']->callbacks : array();
+
+	if ( null !== $cache && $key === $cache_key ) {
+		return $cache;
+	}
+
+	$db_settings = array(
+		// Interface.
+		'enable_post_types'       => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'remove_wp_meta_box'      => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'enable_options_pages_ui' => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		// API & Scripts.
+		'enable_shortcode'        => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'rest_api_enabled'        => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'rest_api_format'         => array(
+			'sanitize_callback' => 'acf_sanitize_rest_api_format',
+			'autoload'          => true,
+		),
+		'preload_blocks'          => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'enable_datastore'        => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		// AI & GEO.
+		'enable_abilities'        => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		'enable_schema'           => array(
+			'sanitize_callback' => 'wp_validate_boolean',
+			'autoload'          => true,
+		),
+		// Field Specific Settings.
+		'google_api_key'          => array(
+			'sanitize_callback' => 'sanitize_text_field',
+			'autoload'          => true,
+		),
+		'google_api_client'       => array(
+			'sanitize_callback' => 'sanitize_text_field',
+			'autoload'          => true,
+		),
+	);
+
+	// A filter callback that calls acf_get_setting() would otherwise recurse forever.
+	if ( $building ) {
+		return $db_settings;
+	}
+
+	$building = true;
+	try {
+		/**
+		 * Filters the settings that can be saved in the database from the settings page.
+		 *
+		 * Each entry is keyed by the setting name and needs a callable 'sanitize_callback', which runs on save.
+		 * 'autoload' is optional and defaults to true.
+		 *
+		 * @since SCF 6.9.10
+		 *
+		 * @param array $db_settings The settings allowed in the database.
+		 */
+		$filtered = apply_filters( 'acf/settings/allowed_db_settings', $db_settings );
+	} finally {
+		$building = false;
+	}
+
+	// acf_get_setting() and acf_update_setting() read 'sanitize_callback' and 'autoload' directly.
+	$db_settings = acf_normalize_allowed_db_settings( $filtered, $db_settings );
+
+	$cache     = $db_settings;
+	$cache_key = $key;
+
+	// Options that haven't been saved yet aren't autoloaded, so load them all in one query
+	// rather than one query each from acf_get_setting(). Requires WordPress 6.4.
+	if ( function_exists( 'wp_prime_option_caches' ) ) {
+		wp_prime_option_caches(
+			array_map(
+				function ( $name ) {
+					return 'acf_' . $name;
+				},
+				array_keys( $db_settings )
+			)
+		);
+	}
+
+	return $db_settings;
+}
+
+/**
+ * Normalizes the settings returned by the "acf/settings/allowed_db_settings" filter.
+ *
+ * Each entry needs a callable 'sanitize_callback'. It runs on every save and SCF can't pick one for an unknown
+ * setting, so entries without one are dropped and can't be saved. 'autoload' defaults to true, like SCF's own
+ * settings. A filter that doesn't return an array leaves SCF's own settings in place.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param mixed $settings The filtered settings.
+ * @param array $defaults SCF's own settings, used when the filter doesn't return an array.
+ * @return array<string, array{sanitize_callback: callable, autoload: bool}>
+ */
+function acf_normalize_allowed_db_settings( $settings, array $defaults ): array {
+	$problems = array();
+
+	if ( ! is_array( $settings ) ) {
+		$problems[] = array( 'not_array', '' );
+		$settings   = $defaults;
+	}
+
+	$normalized = array();
+
+	foreach ( $settings as $name => $entry ) {
+		if ( ! is_string( $name ) || '' === $name ) {
+			$problems[] = array( 'invalid_name', (string) $name );
+			continue;
+		}
+
+		if ( ! is_array( $entry ) || ! isset( $entry['sanitize_callback'] ) || ! is_callable( $entry['sanitize_callback'] ) ) {
+			$problems[] = array( 'no_sanitizer', $name );
+			continue;
+		}
+
+		$normalized[ $name ] = array_merge(
+			$entry,
+			array(
+				'sanitize_callback' => $entry['sanitize_callback'],
+				'autoload'          => isset( $entry['autoload'] ) ? (bool) $entry['autoload'] : true,
+			)
+		);
+	}
+
+	if ( $problems ) {
+		acf_report_invalid_allowed_db_settings( $problems );
+	}
+
+	return $normalized;
+}
+
+/**
+ * Reports problems with the "acf/settings/allowed_db_settings" filter with _doing_it_wrong(), once each.
+ *
+ * The allowed settings are often built before "init", when loading SCF's translations would itself trigger a
+ * notice, so the report waits for "init" if it hasn't run yet.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param array[] $problems Each an array of the problem type and the setting name.
+ * @return void
+ */
+function acf_report_invalid_allowed_db_settings( array $problems ) {
+	static $reported = array();
+
+	$new = array();
+	foreach ( $problems as $problem ) {
+		$id = implode( ':', $problem );
+		if ( ! isset( $reported[ $id ] ) ) {
+			$reported[ $id ] = true;
+			$new[]           = $problem;
+		}
+	}
+
+	if ( ! $new ) {
+		return;
+	}
+
+	$report = function () use ( $new ) {
+		foreach ( $new as $problem ) {
+			list( $type, $name ) = $problem;
+
+			if ( 'not_array' === $type ) {
+				$message = esc_html__( 'The "acf/settings/allowed_db_settings" filter must return an array of settings.', 'secure-custom-fields' );
+			} elseif ( 'invalid_name' === $type ) {
+				$message = sprintf(
+					/* translators: %s: the array key used for the setting */
+					esc_html__( 'Settings registered with the "acf/settings/allowed_db_settings" filter must be keyed by their name. The setting keyed "%s" can\'t be saved to the database.', 'secure-custom-fields' ),
+					esc_html( $name )
+				);
+			} else {
+				$message = sprintf(
+					/* translators: %s: the setting name */
+					esc_html__( 'The "%s" setting registered with the "acf/settings/allowed_db_settings" filter needs a callable "sanitize_callback". It can\'t be saved to the database.', 'secure-custom-fields' ),
+					esc_html( $name )
+				);
+			}
+
+			_doing_it_wrong( 'acf_get_allowed_db_settings', $message, '6.9.10' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped above.
+		}
+	};
+
+	if ( did_action( 'init' ) ) {
+		$report();
+	} else {
+		add_action( 'init', $report );
+	}
+}
+
+/**
+ * Sanitizes the REST API format setting value.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param mixed $value The incoming value.
+ * @return string The sanitized value, defaulting to 'light'.
+ */
+function acf_sanitize_rest_api_format( $value ) {
+	return in_array( $value, array( 'light', 'standard' ), true ) ? $value : 'light';
 }
 
 /**
@@ -1350,9 +1698,10 @@ function acf_get_grouped_posts( $args ) {
 		$args['acf_restrict_unreadable_posts'] = true;
 	}
 
-	// find array of post_type
-	$post_types          = acf_get_array( $args['post_type'] );
+	// find array of post_type, deduplicated so each type is only queried and grouped once
+	$post_types          = array_values( array_unique( acf_get_array( $args['post_type'] ) ) );
 	$is_single_post_type = ( count( $post_types ) === 1 );
+	$args['post_type']   = $post_types;
 
 	// WordPress 6.8+ sorts post_type arrays for cache key generation
 	// We need to use the same sorted order when processing results
@@ -1729,6 +2078,7 @@ function acf_get_post_title( $post = 0, $is_search = false ) {
  * REST API, because these fields can reference any post type in the editor.
  *
  * @since ACF 6.8.11
+ * @since SCF 6.9.11 Attachments can also be read by users who can read the post they're attached to.
  *
  * @param integer|WP_User $user  The user ID or object. 0 for visitors who aren't logged in.
  * @param integer|WP_Post $post  The post ID or object.
@@ -1750,6 +2100,11 @@ function acf_user_can_read_post( $user, $post, $field = array() ) {
 		$can_read = 'publish' === get_post_status( $post )
 			|| is_post_publicly_viewable( $post )
 			|| user_can( $user, 'read_post', $post->ID );
+	}
+
+	// Attachments can also be read by users who can read the post they're attached to, as in Gallery's AJAX check.
+	if ( ! $can_read && $post && 'attachment' === $post->post_type && 'inherit' === $post->post_status && $post->post_parent > 0 && get_post( $post->post_parent ) ) {
+		$can_read = user_can( $user, 'read_post', $post->post_parent );
 	}
 
 	/**
@@ -1884,10 +2239,12 @@ function _acf_is_checking_submitted_post_ids() {
 }
 
 /**
- * The internal ACF function to return whether a field is, or contains, a Relationship, Post Object or
- * Page Link field, at any depth inside Repeater, Group, Clone and Flexible Content fields.
+ * The internal ACF function to return whether a field is, or contains, a Relationship, Post Object,
+ * Page Link, File, Image or Gallery field, at any depth inside Repeater, Group, Clone and Flexible Content
+ * fields.
  *
  * @since ACF 6.8.11
+ * @since SCF 6.9.11 Also matches File, Image and Gallery fields.
  *
  * @param array $field The field array.
  * @return boolean
@@ -1901,7 +2258,7 @@ function _acf_field_has_relational_fields( $field ) {
 		return $cache[ $key ];
 	}
 
-	$has_relational = in_array( $field['type'] ?? '', array( 'relationship', 'post_object', 'page_link' ), true );
+	$has_relational = in_array( $field['type'] ?? '', array( 'relationship', 'post_object', 'page_link', 'file', 'image', 'gallery' ), true );
 	$children       = acf_get_array( $field['sub_fields'] ?? array() );
 
 	foreach ( acf_get_array( $field['layouts'] ?? array() ) as $layout ) {
@@ -1956,12 +2313,18 @@ function _acf_get_stored_post_ids_snapshot( $post_id ) {
 				continue;
 			}
 
-			$field_key                  = $meta[ '_' . $name ];
+			$field_key = $meta[ '_' . $name ];
+
+			// Other plugins can store their own data under a `_` prefixed meta name, such as an array.
+			if ( ! is_string( $field_key ) || ! acf_is_field_key( $field_key ) ) {
+				continue;
+			}
+
 			$snapshot['names'][ $name ] = true;
 
 			if ( ! isset( $relational[ $field_key ] ) ) {
 				$field                    = acf_get_field( $field_key );
-				$relational[ $field_key ] = $field && in_array( $field['type'], array( 'relationship', 'post_object', 'page_link' ), true );
+				$relational[ $field_key ] = $field && in_array( $field['type'], array( 'relationship', 'post_object', 'page_link', 'file', 'image', 'gallery' ), true );
 			}
 
 			if ( ! $relational[ $field_key ] ) {
@@ -2115,6 +2478,78 @@ function acf_remove_disallowed_post_ids( $value, $post_id, $field ) {
 
 	return acf_is_sequential_array( $value ) ? array_values( $value ) : $value;
 }
+
+/**
+ * Shows a validation error when a File, Image or Gallery field is submitted with media the user can't
+ * read, instead of saving the field without it and no notice.
+ *
+ * Only a hint: acf_remove_disallowed_post_ids() still drops that media when the value is saved. Media
+ * already stored in the field passes, as it does there. Only inputs named `acf[...]` are checked, as they
+ * save to the object in `_acf_post_id`; other forms, such as nav menu items, save each value elsewhere.
+ *
+ * @since SCF 6.9.11
+ *
+ * @param boolean|string $valid The current validity, or an error message.
+ * @param mixed          $value The submitted value.
+ * @param array          $field The field array.
+ * @param string         $input The input element's name attribute.
+ * @return boolean|string
+ */
+function scf_validate_readable_attachments( $valid, $value, $field, $input ) {
+	if ( true !== $valid || empty( $value ) || ! in_array( $field['type'], array( 'file', 'image', 'gallery' ), true ) || 0 !== strpos( $input, 'acf[' ) ) {
+		return $valid;
+	}
+
+	// Only check objects the user can edit, so the result can't tell anyone what another object stores.
+	$post_id = scf_get_validated_post_id();
+	if ( '' === $post_id || ! acf_current_user_can_edit_in_context( acf_decode_post_id( $post_id ) ) ) {
+		return $valid;
+	}
+
+	// The save-time check only runs while saving submitted values.
+	$ids     = array_values( array_filter( array_map( 'acf_idval', acf_get_array( $value ) ) ) );
+	$allowed = _acf_save_submitted_values(
+		static function () use ( $ids, $post_id, $field ) {
+			return acf_remove_disallowed_post_ids( $ids, $post_id, $field );
+		}
+	);
+
+	if ( count( $allowed ) === count( $ids ) ) {
+		return $valid;
+	}
+
+	return __( 'You do not have permission to use the selected media.', 'secure-custom-fields' );
+}
+add_filter( 'acf/validate_value', 'scf_validate_readable_attachments', 10, 4 );
+
+/**
+ * Returns the ACF post ID of the object a submitted form saves to, from its `_acf_post_id` input.
+ *
+ * @since SCF 6.9.11
+ *
+ * @return string The ACF post ID, or an empty string if the form didn't submit one.
+ */
+function scf_get_validated_post_id() {
+	// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Validation runs after the form's nonce is checked.
+	return isset( $_POST['_acf_post_id'] ) && is_scalar( $_POST['_acf_post_id'] ) ? sanitize_text_field( wp_unslash( $_POST['_acf_post_id'] ) ) : '';
+}
+
+/**
+ * Discards the stored post IDs recorded while validating, once validation has finished, so the save
+ * records them again. Validation records them once for all the fields it checks.
+ *
+ * @since SCF 6.9.11
+ *
+ * @return void
+ */
+function scf_clear_validated_post_ids_snapshot() {
+	$post_id = scf_get_validated_post_id();
+
+	if ( '' !== $post_id ) {
+		_acf_clear_stored_post_ids_snapshot( $post_id );
+	}
+}
+add_action( 'acf/validate_save_post', 'scf_clear_validated_post_ids_snapshot', PHP_INT_MAX );
 
 /**
  * Removes posts that can't be read from a relational field's value before it's formatted.
@@ -3142,6 +3577,11 @@ function acf_upload_files( $ancestors = array() ) {
 	// file found!
 	$attachment_id = acf_upload_file( $file );
 
+	// Remember the upload so acf_connect_attachment_to_post() attaches it even if the uploader cannot edit it.
+	if ( is_int( $attachment_id ) ) {
+		acf_append_data( 'acf_uploaded_attachments', array( $attachment_id ) );
+	}
+
 	// update $_POST
 	array_unshift( $ancestors, 'acf' );
 	acf_update_nested_array( $_POST, $ancestors, $attachment_id );
@@ -4039,7 +4479,7 @@ function acf_validate_is_image_attachment_prepare( $errors, $file, $attachment, 
 	$attachment_id = (int) acf_maybe_get( $attachment, 'id', 0 );
 
 	if ( $attachment_id ) {
-		if ( ! wp_attachment_is_image( $attachment_id ) ) {
+		if ( ! acf_is_valid_image_attachment_id( $attachment_id ) ) {
 			$errors['invalid_image'] = $error_message;
 		}
 
@@ -4117,6 +4557,31 @@ function acf_validate_is_image_attachment( $errors, $file, $attachment, $field, 
 	}
 
 	return acf_validate_is_image_attachment_basic_upload( $errors, $file, $attachment, $field, $context, $error_message );
+}
+
+/**
+ * Returns whether an attachment ID passes save-time image validation.
+ *
+ * Trusts post_mime_type rather than wp_attachment_is_image(), which bails when
+ * get_attached_file() is empty (stream-wrapped filesystems / some offload
+ * plugins). Deleted IDs, non-attachment posts, and non-image mimes fail.
+ *
+ * @since SCF 6.9.10
+ *
+ * @param integer|string $attachment_id The attachment ID.
+ * @return boolean
+ */
+function acf_is_valid_image_attachment_id( $attachment_id ) {
+	if ( ! is_numeric( $attachment_id ) ) {
+		return false;
+	}
+
+	$attachment = get_post( (int) $attachment_id );
+	if ( ! $attachment || 'attachment' !== $attachment->post_type ) {
+		return false;
+	}
+
+	return is_string( $attachment->post_mime_type ) && strpos( $attachment->post_mime_type, 'image/' ) === 0;
 }
 
 /**
@@ -4909,6 +5374,18 @@ function acf_connect_attachment_to_post( $attachment_id = 0, $post_id = 0 ) {
 		return false;
 	}
 
+	// A submitted value may only re-parent an attachment the current user uploaded or can edit, as core
+	// requires in wp_ajax_send_attachment_to_editor(). Files uploaded in this request count as the user's
+	// own, so logged-out acf_form() visitors and subscribers with upload_files keep their uploads attached.
+	if ( _acf_is_checking_submitted_post_ids() ) {
+		$user_id     = get_current_user_id();
+		$is_uploaded = in_array( (int) $attachment_id, acf_get_array( acf_get_data( 'acf_uploaded_attachments' ) ), true );
+		$is_own      = $user_id && (int) get_post_field( 'post_author', (int) $attachment_id ) === $user_id;
+		if ( ! $is_uploaded && ! $is_own && ! current_user_can( 'edit_post', (int) $attachment_id ) ) {
+			return false;
+		}
+	}
+
 	// vars
 	$post = get_post( $attachment_id );
 
@@ -5270,3 +5747,20 @@ function acf_is_multisite_main_site() {
 	}
 	return false;
 }
+
+/**
+ * Allow filterable permissions metabox callbacks.
+ *
+ * @since   SCF 6.9.10
+ *
+ * @param   boolean $enable_meta_box_cb_edit Can the current user edit metabox callbacks.
+ * @return  boolean
+ */
+function acf_settings_enable_meta_box_cb_edit( $enable_meta_box_cb_edit ): bool {
+	if ( ! is_super_admin() ) {
+		return false;
+	}
+
+	return (bool) $enable_meta_box_cb_edit;
+}
+add_filter( 'acf/settings/enable_meta_box_cb_edit', 'acf_settings_enable_meta_box_cb_edit', 1 );

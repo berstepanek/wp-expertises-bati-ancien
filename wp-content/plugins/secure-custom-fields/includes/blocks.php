@@ -130,19 +130,23 @@ function acf_handle_json_block_registration( $settings, $metadata ) {
 
 	// Map custom SCF properties from the SCF key, with localization.
 	$property_mappings = array(
-		'renderCallback'           => 'render_callback',
-		'renderTemplate'           => 'render_template',
-		'mode'                     => 'mode',
-		'blockVersion'             => 'acf_block_version',
-		'postTypes'                => 'post_types',
-		'validate'                 => 'validate',
-		'validateOnLoad'           => 'validate_on_load',
-		'usePostMeta'              => 'use_post_meta',
-		'hideFieldsInSidebar'      => 'hide_fields_in_sidebar',
-		'expandedEditorButtons'    => 'expanded_editor_buttons',
-		'autoInlineEditing'        => 'auto_inline_editing',
-		'expandedEditorButtonText' => 'expanded_editor_button_text',
-		'renderPreview'            => 'render_preview',
+		'renderCallback'               => 'render_callback',
+		'renderTemplate'               => 'render_template',
+		'mode'                         => 'mode',
+		'blockVersion'                 => 'acf_block_version',
+		'postTypes'                    => 'post_types',
+		'validate'                     => 'validate',
+		'validateOnLoad'               => 'validate_on_load',
+		'usePostMeta'                  => 'use_post_meta',
+		'hideFieldsInSidebar'          => 'hide_fields_in_sidebar',
+		'expandedEditorButtons'        => 'expanded_editor_buttons',
+		'autoInlineEditing'            => 'auto_inline_editing',
+		'expandedEditorButtonText'     => 'expanded_editor_button_text',
+		'placeholderButtonText'        => 'placeholder_button_text',
+		'renderPreview'                => 'render_preview',
+		'defaultBlock'                 => 'default_block',
+		'directInsert'                 => 'direct_insert',
+		'allowDangerousPreviewScripts' => 'allow_dangerous_preview_scripts',
 	);
 	$textdomain        = ! empty( $metadata['textdomain'] ) ? $metadata['textdomain'] : 'secure-custom-fields';
 	$i18n_schema       = get_block_metadata_i18n_schema();
@@ -465,6 +469,34 @@ function acf_get_block_type( $name ) {
 }
 
 /**
+ * Returns true if inline `<script>` tags in block preview HTML may run in the block editor for all ACF blocks.
+ *
+ * Preview HTML can contain field values entered by other, possibly lower-privileged, users, so inline scripts are
+ * disabled by default. Individual block types can opt in with `allow_dangerous_preview_scripts` in
+ * acf_register_block_type(), or `allowDangerousPreviewScripts` under the `acf` key in block.json. Enqueueing scripts
+ * with the block and using the `render_block_preview` JS action is the recommended alternative.
+ *
+ * @since SCF 6.9.10
+ *
+ * @return boolean
+ */
+function acf_blocks_allow_dangerous_preview_scripts() {
+	/**
+	 * Filters whether inline `<script>` tags in block preview HTML may run in the block editor, for all ACF blocks.
+	 * Block types that set `allow_dangerous_preview_scripts` run their preview scripts regardless.
+	 *
+	 * Only enable this if no block template prints unescaped field values inside `<script>` tags, as anyone who can
+	 * edit a block's fields could otherwise run JavaScript in the browser of other users who view the block in the
+	 * editor.
+	 *
+	 * @since SCF 6.9.10
+	 *
+	 * @param boolean $allowed Whether inline preview scripts may run. Default false.
+	 */
+	return (bool) apply_filters( 'acf/blocks/allow_dangerous_preview_scripts', false );
+}
+
+/**
  * Removes a block type for the given name.
  *
  * @since   ACF 5.7.12
@@ -737,6 +769,8 @@ function acf_validate_block_type( $block ) {
 			'enqueue_style'   => false,
 			'enqueue_script'  => false,
 			'enqueue_assets'  => false,
+			'default_block'   => array(),
+			'direct_insert'   => false,
 		)
 	);
 
@@ -779,6 +813,11 @@ function acf_validate_block_type( $block ) {
 		}
 	}
 
+	// Allow 'default_block' to be passed as a block name string.
+	if ( is_string( $block['default_block'] ) && '' !== $block['default_block'] ) {
+		$block['default_block'] = array( 'name' => $block['default_block'] );
+	}
+
 	// Return block.
 	return $block;
 }
@@ -816,6 +855,9 @@ function acf_prepare_block( $block ) {
 		'enqueue_assets',
 		'post_types',
 		'use_post_meta',
+		'allow_dangerous_preview_scripts',
+		'auto_inline_editing',
+		'acf_block_version',
 	);
 	$block     = array_diff_key( $block, array_flip( $protected ) );
 
@@ -1547,8 +1589,35 @@ function acf_enqueue_block_assets() {
 			// Block.json setting takes precedence over the filter default.
 			$button_text = $block_json_text ? $block_json_text : $default_text;
 
-			// Sanitize the button text to prevent XSS.
-			$block['expanded_editor_button_text'] = is_string( $button_text ) ? acf_esc_html( $button_text ) : '';
+			// Button labels are rendered as plain text, so strip tags rather than allowing any HTML.
+			$block['expanded_editor_button_text'] = is_string( $button_text ) ? esc_html( wp_strip_all_tags( $button_text ) ) : '';
+
+			// Cast so PHP-falsy values such as '0' don't enable preview scripts in JS.
+			$block['allow_dangerous_preview_scripts'] = ! empty( $block['allow_dangerous_preview_scripts'] );
+
+			// Get the placeholder button text from block.json (if set).
+			$block_json_placeholder_text = ! empty( $block['placeholder_button_text'] ) ? $block['placeholder_button_text'] : '';
+
+			/**
+			 * Filters the default placeholder button text for blocks.
+			 *
+			 * This filter provides a global default for the "Edit Block" button shown in the
+			 * placeholder of blocks that don't render a preview.
+			 * The block.json `placeholderButtonText` setting takes precedence over this filter.
+			 *
+			 * @since SCF 6.9.10
+			 *
+			 * @param string $button_text The default button text. Empty string uses "Edit Block" translation.
+			 * @param array  $block       The block configuration array.
+			 * @return string The filtered default button text.
+			 */
+			$default_placeholder_text = apply_filters( 'acf/blocks/default_placeholder_button_text', '', $block );
+
+			// Block.json setting takes precedence over the filter default.
+			$placeholder_text = $block_json_placeholder_text ? $block_json_placeholder_text : $default_placeholder_text;
+
+			// Button labels are rendered as plain text, so strip tags rather than allowing any HTML.
+			$block['placeholder_button_text'] = is_string( $placeholder_text ) ? esc_html( wp_strip_all_tags( $placeholder_text ) ) : '';
 
 			return $block;
 		},
@@ -1558,8 +1627,9 @@ function acf_enqueue_block_assets() {
 	// Localize data.
 	acf_localize_data(
 		array(
-			'blockTypes' => array_values( $block_types ),
-			'postType'   => get_post_type(),
+			'blockTypes'                           => array_values( $block_types ),
+			'postType'                             => get_post_type(),
+			'allowDangerousPreviewScriptsInBlocks' => acf_blocks_allow_dangerous_preview_scripts(),
 		)
 	);
 
@@ -2197,6 +2267,11 @@ function acf_add_block_meta_values( $block, $post_id ) {
 		return $block;
 	}
 
+	// Bail if the post is password protected and the current user can't edit it.
+	if ( acf_post_password_required( $post_id ) && ! acf_current_user_can_edit_post( (int) $post_id ) ) {
+		return $block;
+	}
+
 	$fields = acf_get_block_fields( $block );
 
 	if ( empty( $fields ) ) {
@@ -2211,11 +2286,11 @@ function acf_add_block_meta_values( $block, $post_id ) {
 		$value = acf_get_value( $post_id, $field );
 
 		// Make sure we got a value (i.e. $allow_load = true).
-		if ( ! $store->has( "{$post_id}:{$field['name']}" ) ) {
+		if ( ! $store->has( scf_get_value_cache_key( $post_id, $field['name'] ) ) ) {
 			continue;
 		}
 
-		$store->set( "{$block_id}:{$field['name']}", $value );
+		$store->set( scf_get_value_cache_key( $block_id, $field['name'] ), $value );
 
 		$values[ $field['name'] ]       = $value;
 		$values[ '_' . $field['name'] ] = $field['key']; // TODO: Is there a better way to generate this?
@@ -2229,19 +2304,57 @@ function acf_add_block_meta_values( $block, $post_id ) {
 }
 
 /**
+ * Records whether the current user can edit a post before an update is written, while block meta
+ * values are waiting to be saved.
+ *
+ * Saving can take away the permission to edit the post, for example when a role that can publish
+ * but not edit published posts publishes its own draft. Core checked the permission before the
+ * write, so acf_save_block_meta_values() accepts it too.
+ *
+ * @since SCF 6.9.11
+ * @access private
+ *
+ * @param integer $post_id The ID of the post being updated.
+ * @return void
+ */
+function _acf_record_block_meta_edit_permission( $post_id ) {
+	if ( acf_get_store( 'block-meta-values' )->get() ) {
+		acf_set_data( "block_meta_could_edit_{$post_id}", current_user_can( 'edit_post', $post_id ) );
+	}
+}
+add_action( 'pre_post_update', '_acf_record_block_meta_edit_permission' );
+
+/**
  * Stores ACF field values in post meta for any blocks configured to do so.
  *
  * @since ACF 6.3
+ * @since SCF 6.9.11 Only saves for users who could write the post, or from a trusted context.
  *
  * @param integer $post_id The ID of the post being saved.
  * @param WP_Post $post    The post object.
+ * @param boolean $update  Whether this is an update of an existing post.
  * @return void
  */
-function acf_save_block_meta_values( $post_id, $post ) {
+function acf_save_block_meta_values( $post_id, $post, $update = true ) {
+	$could_edit = acf_get_data( "block_meta_could_edit_{$post_id}" );
+	if ( null !== $could_edit ) {
+		acf_set_data( "block_meta_could_edit_{$post_id}", null );
+	}
+
 	$meta_values = acf_get_block_meta_values_to_save( $post->post_content, $post_id );
 
 	if ( empty( $meta_values ) ) {
 		return;
+	}
+
+	// Anyone who can write post_content controls these values, so only save them for users who could write the post:
+	// who can edit it now, could edit it before this update, or can create posts of its type when inserting it.
+	if ( ! acf_is_trusted_save_context() && ! $could_edit && ! current_user_can( 'edit_post', $post_id ) ) {
+		$post_type = get_post_type_object( $post->post_type );
+
+		if ( $update || ! $post_type || ! current_user_can( $post_type->cap->create_posts ) ) {
+			return;
+		}
 	}
 
 	// Block meta values come from post_content, never from uploads.
@@ -2250,7 +2363,7 @@ function acf_save_block_meta_values( $post_id, $post ) {
 	// Save values for any post meta blocks.
 	acf_save_post( $post_id, $meta_values );
 }
-add_action( 'save_post', 'acf_save_block_meta_values', 10, 2 );
+add_action( 'save_post', 'acf_save_block_meta_values', 10, 3 );
 
 /**
  * Iterates over blocks in post content and retrieves values

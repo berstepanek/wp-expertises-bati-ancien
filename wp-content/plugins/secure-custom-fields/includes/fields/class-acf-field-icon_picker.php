@@ -133,6 +133,15 @@ if ( ! class_exists( 'acf_field_icon_picker' ) ) :
 		public function render_field( $field ) {
 			$uploader = acf_get_setting( 'uploader' );
 
+			// The stored value can be a string, for example after a Text field is changed to an Icon Picker.
+			$field['value'] = wp_parse_args(
+				is_array( $field['value'] ) ? $field['value'] : array(),
+				array(
+					'type'  => null,
+					'value' => null,
+				)
+			);
+
 			// Enqueue uploader scripts
 			if ( $uploader === 'wp' ) {
 				acf_enqueue_uploader();
@@ -211,8 +220,10 @@ if ( ! class_exists( 'acf_field_icon_picker' ) ) :
 								>
 									<div class="acf-icon-picker-media-library-preview-img" style="<?php echo esc_attr( 'media_library' !== $field['value']['type'] ? 'display: none;' : '' ); ?>">
 										<?php
-											$img_url = wp_get_attachment_image_url( $field['value']['value'], 'thumbnail' );
-											// If the type is media_library, then we need to show the media library preview.
+										$img_url = '';
+										if ( 'media_library' === $field['value']['type'] && is_numeric( $field['value']['value'] ) ) {
+											$img_url = wp_get_attachment_image_url( (int) $field['value']['value'], 'thumbnail' );
+										}
 										?>
 											<img src="<?php echo esc_url( $img_url ); ?>" alt="<?php esc_attr_e( 'The currently selected image preview', 'secure-custom-fields' ); ?>" />
 									</div>

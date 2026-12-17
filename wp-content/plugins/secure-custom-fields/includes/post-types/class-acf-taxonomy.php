@@ -73,6 +73,7 @@ if ( ! class_exists( 'ACF_Taxonomy' ) ) {
 			parent::__construct();
 
 			add_action( 'acf/init', array( $this, 'register_taxonomies' ), 6 );
+			add_filter( 'wp_insert_post_data', array( $this, 'keep_stored_meta_box_callbacks_in_post_data' ), 9, 2 );
 		}
 
 		/**
@@ -226,7 +227,7 @@ if ( ! class_exists( 'ACF_Taxonomy' ) ) {
 				'meta_box'               => 'default',
 				'meta_box_cb'            => '',
 				'meta_box_sanitize_cb'   => '',
-				'allow_ai_access'        => false,
+				'enable_acf_abilities'   => true,
 				'ai_description'         => '',
 			);
 		}
@@ -651,6 +652,47 @@ if ( ! class_exists( 'ACF_Taxonomy' ) ) {
 				 * @param   array $post The post array.
 				 */
 				$post = apply_filters( "acf/translate_{$this->hook_name}", $post );
+			}
+
+			return $post;
+		}
+
+		/**
+		 * Updates a taxonomy, keeping the stored meta box callbacks when the current user can't edit them.
+		 *
+		 * Local JSON sync and other trusted saves wrapped in acf_skip_internal_post_sanitization() are left as given.
+		 *
+		 * @since SCF 6.9.10
+		 *
+		 * @param array $post The ACF post array.
+		 * @return array
+		 */
+		public function update_post( $post ) {
+			if ( ! acf_get_data( 'skip_internal_post_sanitization' ) && ! acf_get_setting( 'enable_meta_box_cb_edit' ) ) {
+				$post = $this->keep_stored_meta_box_callbacks( $post, ! empty( $post['ID'] ) ? $this->get_raw_post( $post['ID'] ) : false );
+			}
+
+			return parent::update_post( $post );
+		}
+
+		/**
+		 * Returns the taxonomy settings with the stored meta box and sanitization callbacks.
+		 *
+		 * @since SCF 6.9.11
+		 *
+		 * @param array       $post          The settings being saved.
+		 * @param array|false $existing_post The stored raw taxonomy, or false for a new one.
+		 * @return array
+		 */
+		public function keep_stored_meta_box_callbacks( array $post, $existing_post ) {
+			$existing_post = is_array( $existing_post ) ? $existing_post : array();
+
+			$post['meta_box_cb']          = ! empty( $existing_post['meta_box_cb'] ) ? (string) $existing_post['meta_box_cb'] : '';
+			$post['meta_box_sanitize_cb'] = ! empty( $existing_post['meta_box_sanitize_cb'] ) ? (string) $existing_post['meta_box_sanitize_cb'] : '';
+
+			// A custom meta box runs the callbacks, so only keep it when it was already stored.
+			if ( isset( $post['meta_box'] ) && 'custom' === $post['meta_box'] && ( empty( $existing_post['meta_box'] ) || 'custom' !== $existing_post['meta_box'] ) ) {
+				$post['meta_box'] = 'default';
 			}
 
 			return $post;

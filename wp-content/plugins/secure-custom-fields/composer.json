@@ -36,6 +36,7 @@
 			"SCF\\Fields\\FlexibleContent\\": "includes/fields/FlexibleContent/",
 			"SCF\\Forms\\": "includes/forms/",
 			"SCF\\Meta\\": "includes/Meta/",
+			"SCF\\Settings_Page\\": "src/Settings_Page/",
 			"SCF\\Site_Health\\": "src/Site_Health/"
 		}
 	},
@@ -87,8 +88,8 @@
 			"@test:phpstan"
 		],
 		"test:php": "phpunit",
-		"test:phpstan": "phpstan analyze --memory-limit=2G",
-		"test:phpstan:baseline": "phpstan analyze --memory-limit=2G --generate-baseline=bin/baseline.neon",
+		"test:phpstan": "phpstan analyze --memory-limit=4G",
+		"test:phpstan:baseline": "phpstan analyze --memory-limit=4G --generate-baseline=bin/baseline.neon",
 		"update-translations": "php bin/update-translations.php"
 	}
 }

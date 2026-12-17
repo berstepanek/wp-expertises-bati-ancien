@@ -64,9 +64,11 @@ class Bindings {
 				return '';
 			}
 
-			$field = get_field_object( $source_attrs['key'], $post_id, true, true, true );
+			// Check the field before formatting its value, which runs the shortcodes in a WYSIWYG value.
+			$field = acf_maybe_get_field( $source_attrs['key'], $post_id );
 
-			if ( ! $field ) {
+			// Don't output another field's value through a field of the same name selected by key.
+			if ( ! $field || ! scf_field_owns_stored_value( $field, $post_id ) ) {
 				return '';
 			}
 
@@ -80,13 +82,14 @@ class Bindings {
 
 			if ( isset( $field['allow_in_bindings'] ) && ! $field['allow_in_bindings'] ) {
 				if ( is_preview() ) {
-					return apply_filters( 'acf/bindings/field_not_allowed_message', '[' . esc_html__( 'The requested SCF field is not allowed to be output in bindings or the SCF Shortcode.', 'secure-custom-fields' ) . ']' );
+					return apply_filters( 'acf/bindings/field_not_allowed_message', '[' . esc_html__( 'The requested SCF field is not available through Block Bindings or the SCF shortcode. Enable "Allow Access to Value in Editor UI" for this field or set allow_in_bindings to true in the field definition.', 'secure-custom-fields' ) . ']' );
 				} else {
 					return '';
 				}
 			}
 
-			$value = $field['value'];
+			$field = get_field_object( $source_attrs['key'], $post_id, true, true, true );
+			$value = $field ? $field['value'] : '';
 
 			// Reduce User data to IDs. The escaped value is rebuilt from the reduced value, as escaping turns user objects into false.
 			if ( acf_bindings_should_reduce_user_data( $field, $post_id, 'bindings' ) ) {

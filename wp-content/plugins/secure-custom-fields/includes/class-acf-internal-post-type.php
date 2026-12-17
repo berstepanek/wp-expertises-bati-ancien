@@ -128,6 +128,15 @@ if ( ! class_exists( 'ACF_Internal_Post_Type' ) ) {
 			 */
 			$post = apply_filters( "acf/load_{$this->hook_name}", $post );
 
+			if (
+				! is_array( $post )
+				|| ! isset( $post['key'], $post['ID'] )
+				|| ! is_scalar( $post['key'] )
+				|| ! is_scalar( $post['ID'] )
+			) {
+				return false;
+			}
+
 			// Store field group using aliases to also find via key, ID and name.
 			$store->set( $post['key'], $post );
 			$store->alias( $post['key'], $post['ID'] );
@@ -535,6 +544,67 @@ if ( ! class_exists( 'ACF_Internal_Post_Type' ) ) {
 			do_action( "acf/update_{$this->hook_name}", $post );
 
 			return $post;
+		}
+
+		/**
+		 * Returns the settings of a post being saved with the meta box callbacks that are stored for it,
+		 * for when the current user can't edit them. Post types without callbacks have nothing to keep.
+		 *
+		 * @since SCF 6.9.11
+		 *
+		 * @param array       $post          The settings being saved.
+		 * @param array|false $existing_post The stored raw post, or false for a new post.
+		 * @return array
+		 */
+		public function keep_stored_meta_box_callbacks( array $post, $existing_post ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Used by the post types that have callbacks.
+			return $post;
+		}
+
+		/**
+		 * Private callback for the "wp_insert_post_data" filter.
+		 *
+		 * Keeps the stored meta box callbacks in the settings of a post being saved when the current
+		 * user can't edit them, however the post is saved. Besides SCF's own save, this covers
+		 * WordPress's post editor, quick edit, XML-RPC, imports and direct wp_insert_post() calls.
+		 *
+		 * @since SCF 6.9.11
+		 * @internal
+		 *
+		 * @param array $data    An array of slashed, sanitized post data.
+		 * @param array $postarr An array of sanitized post data.
+		 * @return array
+		 */
+		public function keep_stored_meta_box_callbacks_in_post_data( $data, $postarr ) {
+			if ( ! isset( $data['post_type'], $data['post_content'] ) || $this->post_type !== $data['post_type'] ) {
+				return $data;
+			}
+
+			if ( acf_get_data( 'skip_internal_post_sanitization' ) || acf_get_setting( 'enable_meta_box_cb_edit' ) ) {
+				return $data;
+			}
+
+			// Read the settings the same way get_raw_post() will, objects included.
+			$content      = wp_unslash( $data['post_content'] );
+			$unserialized = acf_maybe_unserialize( $content );
+			if ( ! is_array( $unserialized ) && ! is_object( $unserialized ) ) {
+				return $data;
+			}
+
+			// Copy the values, so references can't tie the callbacks to other settings.
+			$settings = array();
+			foreach ( (array) $unserialized as $name => $value ) {
+				$settings[ $name ] = $value;
+			}
+
+			$existing_post = ! empty( $postarr['ID'] ) ? $this->get_raw_post( (int) $postarr['ID'] ) : false;
+			$kept_content  = maybe_serialize( $this->keep_stored_meta_box_callbacks( $settings, $existing_post ) );
+
+			// Store exactly the settings that were checked.
+			if ( $kept_content !== $content ) {
+				$data['post_content'] = wp_slash( $kept_content );
+			}
+
+			return $data;
 		}
 
 		/**

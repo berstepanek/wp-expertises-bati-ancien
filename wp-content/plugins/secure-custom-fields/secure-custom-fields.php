@@ -6,7 +6,7 @@
  * Plugin Name:       Secure Custom Fields
  * Plugin URI:        https://developer.wordpress.org/secure-custom-fields/
  * Description:       Secure Custom Fields (SCF) offers an intuitive way for developers to enhance WordPress content management by adding extra fields and options without coding requirements.
- * Version:           6.9.9
+ * Version:           6.9.12
  * Author:            WordPress.org
  * Author URI:        https://wordpress.org/
  * Text Domain:       secure-custom-fields
@@ -33,7 +33,7 @@ if ( ! class_exists( 'ACF' ) ) {
 		 *
 		 * @var string
 		 */
-		public $version = '6.9.9';
+		public $version = '6.9.12';
 
 		/**
 		 * The plugin settings array.
@@ -140,6 +140,7 @@ if ( ! class_exists( 'ACF' ) ) {
 				'url'                     => plugin_dir_url( __FILE__ ),
 				'show_admin'              => true,
 				'show_updates'            => true,
+				'show_settings'           => true,
 				'enable_post_types'       => true,
 				'enable_options_pages_ui' => true,
 				'stripslashes'            => false,
@@ -170,7 +171,8 @@ if ( ! class_exists( 'ACF' ) ) {
 				'enable_shortcode'        => true,
 				'enable_bidirection'      => true,
 				'enable_block_bindings'   => true,
-				'enable_acf_ai'           => false,
+				'enable_abilities'        => true,
+				'enable_meta_box_cb_edit' => true,
 				'enable_schema'           => false,
 				'pro'                     => true,
 			);
@@ -287,6 +289,8 @@ if ( ! class_exists( 'ACF' ) ) {
 				acf_include( 'includes/admin/admin-commands.php' );
 				acf_include( 'includes/admin/beta-features.php' );
 				acf_include( 'includes/admin/class-acf-admin-options-page.php' );
+
+				acf_new_instance( 'SCF\Settings_Page\Settings_Page' );
 			}
 
 			// Include legacy.
@@ -599,11 +603,15 @@ if ( ! class_exists( 'ACF' ) ) {
 		public function register_post_status() {
 
 			// Register the Inactive post status.
+			// Post statuses are global, so this must not be public: a public status would let any
+			// user who can create posts make them publicly visible without the publish capability.
+			// "protected" keeps inactive items in the "All" view of the admin list tables.
 			register_post_status(
 				'acf-disabled',
 				array(
 					'label'                     => _x( 'Inactive', 'post status', 'secure-custom-fields' ),
-					'public'                    => true,
+					'public'                    => false,
+					'protected'                 => true,
 					'exclude_from_search'       => false,
 					'show_in_admin_all_list'    => true,
 					'show_in_admin_status_list' => true,

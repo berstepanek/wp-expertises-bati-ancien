@@ -101,6 +101,24 @@ function scf_rest_sanitize_user_sub_fields( $formatted_value, $raw_value, $sub_f
 }
 
 /**
+ * Returns the sub fields of the layout a Flexible Content row was saved with.
+ *
+ * Resolves the layout the way the field formats the row: by the stored layout
+ * name, with the last layout winning when names repeat.
+ *
+ * @since SCF 6.9.11
+ *
+ * @param array $field   The Flexible Content field array.
+ * @param array $raw_row The raw row value.
+ * @return array|null The layout's sub fields, or null when the row's layout isn't defined.
+ */
+function scf_rest_get_flexible_content_row_sub_fields( $field, $raw_row ) {
+	$layouts = array_column( $field['layouts'] ?? array(), 'sub_fields', 'name' );
+
+	return $layouts[ $raw_row['acf_fc_layout'] ?? '' ] ?? null;
+}
+
+/**
  * Replaces formatted User field data with REST-safe values based on the field definition.
  *
  * @param mixed $formatted_value The formatted field value.
@@ -173,23 +191,18 @@ function scf_rest_sanitize_user_data( $formatted_value, $raw_value, $field ) {
 				continue;
 			}
 
-			$raw_row     = array_key_exists( $row_index, $raw_value ) && is_array( $raw_value[ $row_index ] )
+			$raw_row    = array_key_exists( $row_index, $raw_value ) && is_array( $raw_value[ $row_index ] )
 				? $raw_value[ $row_index ]
 				: array();
-			$layout_name = $formatted_row['acf_fc_layout'] ?? $raw_row['acf_fc_layout'] ?? '';
+			$sub_fields = scf_rest_get_flexible_content_row_sub_fields( $field, $raw_row );
 
-			foreach ( $field['layouts'] ?? array() as $layout ) {
-				if ( ! isset( $layout['name'] ) || $layout_name !== $layout['name'] ) {
-					continue;
-				}
-
+			if ( null !== $sub_fields ) {
 				$formatted_value[ $row_index ] = scf_rest_sanitize_user_sub_fields(
 					$formatted_row,
 					$raw_row,
-					$layout['sub_fields'] ?? array(),
+					$sub_fields,
 					'_name'
 				);
-				break;
 			}
 		}
 	}
@@ -331,23 +344,18 @@ function acf_rest_sanitize_reference_data( $formatted_value, $raw_value, $field 
 				continue;
 			}
 
-			$raw_row     = array_key_exists( $row_index, $raw_value ) && is_array( $raw_value[ $row_index ] )
+			$raw_row    = array_key_exists( $row_index, $raw_value ) && is_array( $raw_value[ $row_index ] )
 				? $raw_value[ $row_index ]
 				: array();
-			$layout_name = $formatted_row['acf_fc_layout'] ?? $raw_row['acf_fc_layout'] ?? '';
+			$sub_fields = scf_rest_get_flexible_content_row_sub_fields( $field, $raw_row );
 
-			foreach ( $field['layouts'] ?? array() as $layout ) {
-				if ( ! isset( $layout['name'] ) || $layout_name !== $layout['name'] ) {
-					continue;
-				}
-
+			if ( null !== $sub_fields ) {
 				$formatted_value[ $row_index ] = acf_rest_sanitize_reference_sub_fields(
 					$formatted_row,
 					$raw_row,
-					$layout['sub_fields'] ?? array(),
+					$sub_fields,
 					'_name'
 				);
-				break;
 			}
 		}
 	}
@@ -431,12 +439,19 @@ function acf_rest_reduce_reference( $formatted_value, $raw_value, $field ) {
  * attachment array in standard-format mode. The other variants (`dashicons`,
  * `url`, `svg`) carry user-provided data with no permission gate needed.
  *
+ * With the "Icon String" return format (the default), the formatted value is
+ * a string rather than an array; for `media_library` icons it is the
+ * attachment URL from `wp_get_attachment_url()`. In that case the type and
+ * attachment ID are read from the stored raw value instead.
+ *
  * When the type is `media_library` and the caller cannot read the target
  * attachment, the field is reduced to the same shape
- * `?acf_format=light` would return: `{ type: 'media_library', value: <int> }`.
- * Everything else passes through unchanged.
+ * `?acf_format=light` would return: `{ type: 'media_library', value: <int> }`,
+ * whatever the field's return format. Everything else passes through
+ * unchanged.
  *
  * @since SCF 6.9.6
+ * @since SCF 6.9.10 Media Library icons using the string return format are also reduced.
  *
  * @param mixed $formatted_value The formatted field value.
  * @param mixed $raw_value       The raw field value.
@@ -445,7 +460,25 @@ function acf_rest_reduce_reference( $formatted_value, $raw_value, $field ) {
  */
 function acf_rest_reduce_icon_picker_reference( $formatted_value, $raw_value, $field ) {
 	if ( ! is_array( $formatted_value ) ) {
-		return $formatted_value;
+		// String return format: a media_library icon is formatted to the bare attachment URL, so gate it on the stored ID.
+		if (
+			! is_array( $raw_value ) ||
+			'media_library' !== ( $raw_value['type'] ?? null ) ||
+			! isset( $raw_value['value'] )
+		) {
+			return $formatted_value;
+		}
+
+		// Same cast as acf_field_icon_picker::format_value(), so the attachment checked is the one that was expanded.
+		$target_id = intval( $raw_value['value'] );
+		if ( $target_id <= 0 || acf_rest_reference_is_exposable( $target_id, $field ) ) {
+			return $formatted_value;
+		}
+
+		return array(
+			'type'  => 'media_library',
+			'value' => $target_id,
+		);
 	}
 
 	$type = $formatted_value['type'] ?? ( is_array( $raw_value ) ? $raw_value['type'] ?? null : null );
@@ -563,6 +596,21 @@ function acf_rest_reference_is_exposable( $target_id, $field ) {
 function scf_rest_format_standard_value( $value, $post_id, $field ) {
 	$value_formatted = acf_format_value( $value, $post_id, $field );
 	$value_formatted = scf_rest_sanitize_user_data( $value_formatted, $value, $field );
+
+	// A full user object never reaches the response, whatever the field definitions say.
+	if ( $value_formatted instanceof WP_User ) {
+		$value_formatted = (int) $value_formatted->ID;
+	} elseif ( is_array( $value_formatted ) ) {
+		array_walk_recursive(
+			$value_formatted,
+			static function ( &$item ) {
+				if ( $item instanceof WP_User ) {
+					$item = (int) $item->ID;
+				}
+			}
+		);
+	}
+
 	return acf_rest_sanitize_reference_data( $value_formatted, $value, $field );
 }
 
@@ -604,7 +652,12 @@ acf_add_filter_variations( 'acf/rest/format_value_for_rest', array( 'type', 'nam
  * `acf/rest/format_value_for_rest` so the sanitizer only runs for field types
  * that can carry reference data (either directly or via containers).
  *
+ * In other formats, only Image and File fields are reduced, because they
+ * follow their return format there. Containers format each subfield through
+ * {@see acf_format_value_for_rest()}, so nested fields reach this filter too.
+ *
  * @since SCF 6.9.6
+ * @since SCF 6.9.11 Image and File fields are reduced in every format.
  *
  * @param mixed          $value_formatted The formatted field value.
  * @param string|integer $post_id         The post ID of the current object.
@@ -616,8 +669,22 @@ acf_add_filter_variations( 'acf/rest/format_value_for_rest', array( 'type', 'nam
 function acf_rest_apply_reference_sanitizer( $value_formatted, $post_id, $field, $value, $format ) {
 	unset( $post_id );
 
-	if ( 'standard' !== $format || empty( $field['type'] ) ) {
+	if ( empty( $field['type'] ) ) {
 		return $value_formatted;
+	}
+
+	if ( 'standard' !== $format ) {
+		if ( ! in_array( $field['type'], array( 'image', 'file' ), true ) ) {
+			return $value_formatted;
+		}
+
+		// Media the user can read keeps its return format, even when its post type isn't shown in the REST API.
+		$attachment_id = (int) acf_idval( $value );
+		if ( $attachment_id > 0 && acf_current_user_can_read_post( $attachment_id, $field ) ) {
+			return $value_formatted;
+		}
+
+		return acf_rest_reduce_reference( $value_formatted, $value, $field );
 	}
 
 	$reducible_types = array_merge(

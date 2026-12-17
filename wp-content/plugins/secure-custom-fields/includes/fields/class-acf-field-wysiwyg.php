@@ -211,6 +211,12 @@ if ( ! class_exists( 'acf_field_wysiwyg' ) ) :
 				$field['media_upload'] = 0;
 			}
 
+			// The Visual editor turns its own placeholders back into markup when it saves, so a value that holds one only gets the Text editor.
+			if ( is_string( $field['value'] ) && preg_match( '/mce:protected|data-(?:mce-|wp-preserve|wp-media|wpview-)/i', html_entity_decode( $field['value'], ENT_QUOTES | ENT_HTML5 ) ) ) {
+				$default_editor = 'html';
+				$show_tabs      = false;
+			}
+
 			// mode
 			$switch_class = ( $default_editor === 'html' ) ? 'html-active' : 'tmce-active';
 
@@ -233,14 +239,11 @@ if ( ! class_exists( 'acf_field_wysiwyg' ) ) :
 			}
 
 			// vars
-			$textarea = acf_get_textarea_input(
-				array(
-					'id'    => $id,
-					'class' => 'wp-editor-area',
-					'name'  => $field['name'],
-					'style' => $height ? "height:{$height}px;" : '',
-					'value' => '%s',
-				)
+			$textarea = array(
+				'id'    => $id,
+				'class' => 'wp-editor-area',
+				'name'  => $field['name'],
+				'style' => $height ? "height:{$height}px;" : '',
 			);
 
 			?>
@@ -267,7 +270,7 @@ if ( ! class_exists( 'acf_field_wysiwyg' ) ) :
 					<?php if ( $field['delay'] ) : ?>
 					<div class="acf-editor-toolbar"><?php esc_html_e( 'Click to initialize TinyMCE', 'secure-custom-fields' ); ?></div>
 				<?php endif; ?>
-					<?php printf( $textarea, $field['value'] ); //phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped by format_for_editor(). ?>
+					<textarea <?php echo acf_esc_attrs( $textarea ); ?>><?php echo $field['value']; //phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped by format_for_editor(). ?></textarea>
 			</div>
 		</div>
 			<?php
@@ -389,9 +392,14 @@ if ( ! class_exists( 'acf_field_wysiwyg' ) ) :
 		 * @return mixed   $value       The modified value
 		 */
 		public function format_value( $value, $post_id, $field, $escape_html ) {
-			// Bail early if no value or not a string.
-			if ( empty( $value ) || ! is_string( $value ) ) {
+			// Bail early if no value.
+			if ( empty( $value ) ) {
 				return $value;
+			}
+
+			// A non-string value can't run through acf_the_content (where escaping is hooked), so escape it directly.
+			if ( ! is_string( $value ) ) {
+				return $escape_html ? map_deep( $value, 'acf_esc_html' ) : $value;
 			}
 
 			if ( $escape_html ) {
